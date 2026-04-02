@@ -2524,7 +2524,7 @@ static int kill_one_process(struct proc* procp, int min_oom_score, struct kill_i
         goto out;
     }
 
-    mem_st = stats_read_memory_stat(per_app_memcg, pid, uid, rss_kb * 1024, anon_rss_kb * 1024,
+    mem_st = stats_read_memory_stat(pid, rss_kb * 1024, anon_rss_kb * 1024,
                                     dmabuf_rss_bytes, swap_kb * 1024);
 
     snprintf(desc, sizeof(desc), "lmk,%d,%d,%d,%d,%d", pid, ki ? (int)ki->kill_reason : -1,
