@@ -2280,6 +2280,11 @@ static struct proc *proc_adj_prev(int oomadj, int pid) {
     struct adjslot_list *head = &procadjslot_list[ADJTOSLOT(oomadj)];
     struct adjslot_list *curr = adjslot_tail(&procadjslot_list[ADJTOSLOT(oomadj)]);
 
+    if (!curr) {
+	    // adjslot_tail may return NULL if the list was modified concurrently.
+	    return NULL;
+    }
+
     while (curr != head) {
         if (((struct proc *)curr)->pid == pid) {
             return (struct proc *)curr->prev;
