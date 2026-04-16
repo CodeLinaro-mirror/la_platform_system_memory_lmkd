@@ -202,6 +202,7 @@ static bool mem_event_update_zoneinfo_supported;
 
 /* lmkd configurable parameters */
 static bool debug_process_killing;
+static bool log_target_selection;
 static bool enable_pressure_upgrade;
 static int64_t upgrade_pressure;
 static int64_t downgrade_pressure;
@@ -2305,6 +2306,10 @@ static struct proc *proc_get_heaviest(int oomadj) {
 
     if ((curr != head) && (curr->next == head)) {
         // Our list only has one process.  No need to access procfs for its size.
+        if (log_target_selection) {
+            ALOGI("Target %d is the only one at oom_adj_score %d",
+                  ((struct proc *)curr)->pid, oomadj);
+        }
         return (struct proc *)curr;
     }
     while (curr != head) {
@@ -2318,12 +2323,24 @@ static struct proc *proc_get_heaviest(int oomadj) {
 
         if (tasksize < 0) {
             struct adjslot_list *next = curr->next;
+            if (log_target_selection) {
+                ALOGI("Removing target %d at oom_adj_score %d", pid, oomadj);
+            }
             pid_remove(pid);
             curr = next;
         } else {
             if (tasksize > maxsize) {
                 maxsize = tasksize;
                 maxprocp = (struct proc *)curr;
+                if (log_target_selection) {
+                    ALOGI("Found heavier target %d at oom_adj_score %d with size %d",
+                          pid, oomadj, tasksize);
+                }
+            } else {
+                if (log_target_selection) {
+                    ALOGI("Skipped smaller target %d at oom_adj_score %d with size %d",
+                          pid, oomadj, tasksize);
+                }
             }
             curr = curr->next;
         }
@@ -2610,6 +2627,7 @@ static int find_and_kill_process(int min_score_adj, struct kill_info *ki, union 
     int i;
     int killed_size = 0;
     bool choose_heaviest_task = kill_heaviest_task;
+    static int last_miss_min_score = -1;
 
     for (i = OOM_SCORE_ADJ_MAX; i >= min_score_adj; i--) {
         struct proc *procp;
@@ -2629,10 +2647,29 @@ static int find_and_kill_process(int min_score_adj, struct kill_info *ki, union 
             if (!procp)
                 break;
 
+            if (log_target_selection) {
+                if (choose_heaviest_task) {
+                    ALOGI("Heaviest target %d selected at oom_adj_score %d",
+                          procp->pid, i);
+                } else {
+                    ALOGI("First target %d selected at oom_adj_score %d",
+                          procp->pid, i);
+                }
+            }
+
             killed_size = kill_one_process(procp, min_score_adj, ki, mi, wi, tm, pd);
             if (killed_size >= 0) {
+                last_miss_min_score = -1;
                 return killed_size;
             }
+        }
+    }
+
+    if (log_target_selection) {
+        // Skip reporting a miss if we already reported at the same level
+        if (min_score_adj != last_miss_min_score) {
+            ALOGI("No targets found at or below oom_adj_score %d", min_score_adj);
+            last_miss_min_score = min_score_adj;
         }
     }
 
@@ -4099,6 +4136,7 @@ static bool update_props() {
     level_oomadj[VMPRESS_LEVEL_CRITICAL] =
         GET_LMK_PROPERTY(int32, "critical", 0);
     debug_process_killing = GET_LMK_PROPERTY(bool, "debug", false);
+    log_target_selection = GET_LMK_PROPERTY(bool, "log_target_selection", false);
 
     /* By default disable upgrade/downgrade logic */
     enable_pressure_upgrade =
