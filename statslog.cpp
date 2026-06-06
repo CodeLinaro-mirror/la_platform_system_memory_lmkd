@@ -36,6 +36,24 @@
 #include <lmkd.h>
 #include <processgroup/processgroup.h>
 
+static MemcgVersion __memcg_version() {
+    std::string cgroupv2_path, memcg_path;
+
+    if (!CgroupGetControllerPath("memory", &memcg_path)) {
+        return MemcgVersion::kNotFound;
+    }
+    return CgroupGetControllerPath(CGROUPV2_HIERARCHY_NAME, &cgroupv2_path) &&
+                           cgroupv2_path == memcg_path
+                   ? MemcgVersion::kV2
+                   : MemcgVersion::kV1;
+}
+
+MemcgVersion memcg_version() {
+    static MemcgVersion version = __memcg_version();
+
+    return version;
+}
+
 #ifdef LMKD_LOG_STATS
 
 /**
@@ -64,52 +82,6 @@ static struct proc* pid_lookup(int pid) {
         ;
 
     return procp;
-}
-
-static void memory_stat_parse_line(const char* line, struct memory_stat* mem_st) {
-    char key[MAX_TASKNAME_LEN + 1];
-    int64_t value;
-
-    if (sscanf(line, "%" STRINGIFY(MAX_TASKNAME_LEN) "s  %" SCNd64 "", key, &value) != 2) {
-        return;
-    }
-
-    if (strcmp(key, "total_") < 0) {
-        return;
-    }
-
-    if (!strcmp(key, "total_pgfault"))
-        mem_st->pgfault = value;
-    else if (!strcmp(key, "total_pgmajfault"))
-        mem_st->pgmajfault = value;
-    else if (!strcmp(key, "total_rss"))
-        mem_st->rss_in_bytes = value;
-    else if (!strcmp(key, "total_cache"))
-        mem_st->cache_in_bytes = value;
-    else if (!strcmp(key, "total_swap"))
-        mem_st->swap_in_bytes = value;
-}
-
-static int memory_stat_from_cgroup(struct memory_stat* mem_st, int pid, uid_t uid __unused) {
-    std::string path;
-    if (!CgroupGetAttributePathForTask("MemStats", pid, &path)) {
-        ALOGE("Querying MemStats path failed");
-        return -1;
-    }
-
-    FILE* fp = fopen(path.c_str(), "r");
-
-    if (fp == NULL) {
-        return -1;
-    }
-
-    char buf[LINE_MAX];
-    while (fgets(buf, LINE_MAX, fp) != NULL) {
-        memory_stat_parse_line(buf, mem_st);
-    }
-    fclose(fp);
-
-    return 0;
 }
 
 static int memory_stat_from_procfs(struct memory_stat* mem_st, int pid) {
@@ -147,20 +119,17 @@ static int memory_stat_from_procfs(struct memory_stat* mem_st, int pid) {
     return 0;
 }
 
-struct memory_stat *stats_read_memory_stat(bool per_app_memcg, int pid, uid_t uid,
-                                           int64_t rss_bytes, int64_t swap_bytes) {
+struct memory_stat* stats_read_memory_stat(int pid, int64_t rss_bytes, int64_t anon_rss_bytes,
+                                           int64_t dmabuf_rss_bytes, int64_t swap_bytes) {
     static struct memory_stat mem_st = {};
     if (!enable_stats_log) {
         return NULL;
     }
 
-    if (per_app_memcg) {
-        if (memory_stat_from_cgroup(&mem_st, pid, uid) == 0) {
-            return &mem_st;
-        }
-    }
     if (memory_stat_from_procfs(&mem_st, pid) == 0) {
         mem_st.rss_in_bytes = rss_bytes;
+        mem_st.anon_rss_in_bytes = anon_rss_bytes;
+        mem_st.dmabuf_rss_in_bytes = dmabuf_rss_bytes;
         mem_st.swap_in_bytes = swap_bytes;
         return &mem_st;
     }
@@ -312,6 +281,8 @@ size_t lmkd_pack_set_kill_occurred(LMK_KILL_OCCURRED_PACKET packet,
         index = pack_int64(packet, index, mem_stat->pgmajfault);
         index = pack_int64(packet, index, mem_stat->rss_in_bytes);
         index = pack_int64(packet, index, mem_stat->cache_in_bytes);
+        index = pack_int64(packet, index, mem_stat->anon_rss_in_bytes);
+        index = pack_int64(packet, index, mem_stat->dmabuf_rss_in_bytes);
         index = pack_int64(packet, index, mem_stat->swap_in_bytes);
         index = pack_int64(packet, index, mem_stat->process_start_time_ns);
     } else {
