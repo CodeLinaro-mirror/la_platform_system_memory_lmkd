@@ -87,10 +87,6 @@
 /* Android Logger event logtags (see event.logtags) */
 #define KILLINFO_LOG_TAG 10195355
 
-/* gid containing AID_SYSTEM required */
-#define INKERNEL_MINFREE_PATH "/sys/module/lowmemorykiller/parameters/minfree"
-#define INKERNEL_ADJ_PATH "/sys/module/lowmemorykiller/parameters/adj"
-
 #define EIGHT_MEGA (1 << 23)
 
 #define TARGET_UPDATE_MIN_INTERVAL_MS 1000
@@ -158,10 +154,6 @@
 
 #define WATCHDOG_TIMEOUT_SEC 2
 
-/* default to old in-kernel interface if no memory pressure events */
-static bool use_inkernel_interface = true;
-static bool has_inkernel_module;
-
 /* memory pressure levels */
 enum vmpressure_level {
     VMPRESS_LEVEL_LOW = 0,
@@ -221,7 +213,6 @@ static int thrashing_critical_pct;
 static int swap_util_max;
 static int64_t filecache_min_kb;
 static int64_t stall_limit_critical;
-static int kpoll_fd;
 static bool delay_monitors_until_boot;
 static int direct_reclaim_threshold_ms;
 static int swap_compression_ratio;
@@ -288,10 +279,10 @@ static struct event_handler_info vmpressure_hinfo[VMPRESS_LEVEL_COUNT];
 
 /*
  * 1 ctrl listen socket, 3 ctrl data socket, 3 memory pressure levels,
- * 1 lmk events + 1 fd to wait for process death + 1 fd to receive kill failure notifications
- * + 1 fd to receive memevent_listener notifications
+ * 1 fd to wait for process death + 1 fd to receive kill failure notifications + 1 fd to receive
+ * memevent_listener notifications
  */
-#define MAX_EPOLL_EVENTS (1 + MAX_DATA_CONN + VMPRESS_LEVEL_COUNT + 1 + 1 + 1 + 1)
+#define MAX_EPOLL_EVENTS (1 + MAX_DATA_CONN + VMPRESS_LEVEL_COUNT + 1 + 1 + 1)
 static int epollfd;
 static int maxevents;
 
@@ -827,77 +818,6 @@ static void stats_write_lmk_kill_occurred(struct kill_stat *kill_st,
 
 }
 
-static void stats_write_lmk_kill_occurred_pid(int pid, struct kill_stat *kill_st,
-                                              struct memory_stat *mem_st) {
-    kill_st->taskname = stats_get_task_name(pid);
-    if (kill_st->taskname != NULL) {
-        stats_write_lmk_kill_occurred(kill_st, mem_st);
-    }
-}
-
-static void poll_kernel(int poll_fd) {
-    if (poll_fd == -1) {
-        // not waiting
-        return;
-    }
-
-    while (1) {
-        char rd_buf[256];
-        int bytes_read = TEMP_FAILURE_RETRY(pread(poll_fd, (void*)rd_buf, sizeof(rd_buf) - 1, 0));
-        if (bytes_read <= 0) break;
-        rd_buf[bytes_read] = '\0';
-
-        int64_t pid;
-        int64_t uid;
-        int64_t group_leader_pid;
-        int64_t rss_in_pages;
-        struct memory_stat mem_st = {};
-        int16_t oom_score_adj;
-        int16_t min_score_adj;
-        int64_t starttime;
-        char* taskname = 0;
-        int64_t rss_kb;
-
-        int fields_read =
-                sscanf(rd_buf,
-                       "%" SCNd64 " %" SCNd64 " %" SCNd64 " %" SCNd64 " %" SCNd64 " %" SCNd64
-                       " %" SCNd16 " %" SCNd16 " %" SCNd64 "\n%m[^\n]",
-                       &pid, &uid, &group_leader_pid, &mem_st.pgfault, &mem_st.pgmajfault,
-                       &rss_in_pages, &oom_score_adj, &min_score_adj, &starttime, &taskname);
-
-        /* only the death of the group leader process is logged */
-        if (fields_read == 10 && group_leader_pid == pid) {
-            mem_st.rss_in_bytes = rss_in_pages * pagesize;
-            rss_kb = mem_st.rss_in_bytes >> 10;
-            ctrl_data_write_lmk_kill_occurred((pid_t)pid, (uid_t)uid, rss_kb);
-            mem_st.process_start_time_ns = starttime * (NS_PER_SEC / sysconf(_SC_CLK_TCK));
-
-            struct kill_stat kill_st = {
-                .uid = static_cast<int32_t>(uid),
-                .kill_reason = NONE,
-                .oom_score = oom_score_adj,
-                .min_oom_score = min_score_adj,
-                .free_mem_kb = 0,
-                .free_swap_kb = 0,
-            };
-            stats_write_lmk_kill_occurred_pid(pid, &kill_st, &mem_st);
-        }
-
-        free(taskname);
-    }
-}
-
-static bool init_poll_kernel() {
-    kpoll_fd = TEMP_FAILURE_RETRY(open("/proc/lowmemorykiller", O_RDONLY | O_NONBLOCK | O_CLOEXEC));
-
-    if (kpoll_fd < 0) {
-        ALOGE("kernel lmk event file could not be opened; errno=%d", errno);
-        return false;
-    }
-
-    return true;
-}
-
 static struct proc *pid_lookup(int pid) {
     struct proc *procp;
 
@@ -1285,11 +1205,6 @@ static void apply_proc_prio(const struct lmk_procprio& params, struct ucred* cre
             /* If this file does not exist the process is dead. */
             return;
         }
-
-        if (use_inkernel_interface) {
-            stats_store_taskname(params.pid, proc_get_name(params.pid, path, sizeof(path)));
-            return;
-        }
     }
 
     register_oom_adj_proc(params, cred);
@@ -1307,19 +1222,6 @@ static void cmd_procremove(LMKD_CTRL_PACKET packet, struct ucred *cred) {
     struct proc *procp;
 
     lmkd_pack_get_procremove(packet, &params);
-
-    if (use_inkernel_interface) {
-        /*
-         * Perform an extra check before the pid is removed, after which it
-         * will be impossible for poll_kernel to get the taskname. poll_kernel()
-         * is potentially a long-running blocking function; however this method
-         * handles AMS requests but does not block AMS.
-         */
-        poll_kernel(kpoll_fd);
-
-        stats_remove_taskname(params.pid);
-        return;
-    }
 
     procp = pid_lookup(params.pid);
     if (!procp) {
@@ -1346,11 +1248,6 @@ static void cmd_procpurge(struct ucred *cred) {
     int i;
     struct proc *procp;
     struct proc *next;
-
-    if (use_inkernel_interface) {
-        stats_purge_tasknames();
-        return;
-    }
 
     for (i = 0; i < PIDHASH_SZ; i++) {
         procp = pidhash[i];
@@ -1423,11 +1320,6 @@ static int get_killcnt(int min_oomadj, int max_oomadj) {
 static int cmd_getkillcnt(LMKD_CTRL_PACKET packet) {
     struct lmk_getkillcnt params;
 
-    if (use_inkernel_interface) {
-        /* kernel driver does not expose this information */
-        return 0;
-    }
-
     lmkd_pack_get_getkillcnt(packet, &params);
 
     return get_killcnt(params.min_oomadj, params.max_oomadj);
@@ -1482,31 +1374,6 @@ static void cmd_target(int ntargets, LMKD_CTRL_PACKET packet) {
     /* Override the last extra comma */
     pstr[-1] = '\0';
     property_set("sys.lmk.minfree_levels", minfree_str);
-
-    if (has_inkernel_module) {
-        char minfreestr[128];
-        char killpriostr[128];
-
-        minfreestr[0] = '\0';
-        killpriostr[0] = '\0';
-
-        for (i = 0; i < lowmem_targets_size; i++) {
-            char val[40];
-
-            if (i) {
-                strlcat(minfreestr, ",", sizeof(minfreestr));
-                strlcat(killpriostr, ",", sizeof(killpriostr));
-            }
-
-            snprintf(val, sizeof(val), "%d", use_inkernel_interface ? lowmem_minfree[i] : 0);
-            strlcat(minfreestr, val, sizeof(minfreestr));
-            snprintf(val, sizeof(val), "%d", use_inkernel_interface ? lowmem_adj[i] : 0);
-            strlcat(killpriostr, val, sizeof(killpriostr));
-        }
-
-        writefilestring(INKERNEL_MINFREE_PATH, minfreestr, true);
-        writefilestring(INKERNEL_ADJ_PATH, killpriostr, true);
-    }
 }
 
 static void cmd_procs_prio(LMKD_CTRL_PACKET packet, const int field_count, struct ucred* cred) {
@@ -1593,7 +1460,7 @@ static void ctrl_command_handler(int dsock_idx) {
             goto wronglen;
         result = -1;
         if (update_props()) {
-            if (!use_inkernel_interface && monitors_initialized) {
+            if (monitors_initialized) {
                 /* Reinitialize monitors to apply new settings */
                 destroy_monitors();
                 if (init_monitors()) {
@@ -3646,11 +3513,6 @@ static bool init_psi_monitors() {
     return true;
 }
 
-static void kernel_event_handler(int data __unused, uint32_t events __unused,
-                                 struct polling_params *poll_params __unused) {
-    poll_kernel(kpoll_fd);
-}
-
 static bool init_monitors() {
     ALOGI("Wakeup counter is reset from %" PRIu64 " to 0", mp_event_count);
     mp_event_count = 0;
@@ -3754,7 +3616,6 @@ static void expand_fd_table(unsigned short num_fds) {
 }
 
 static int init(void) {
-    static struct event_handler_info kernel_poll_hinfo = { 0, kernel_event_handler };
     struct reread_data file_data = {
         .filename = ZONEINFO_PATH,
         .fd = -1,
@@ -3803,36 +3664,16 @@ static int init(void) {
     }
     maxevents++;
 
-    has_inkernel_module = !access(INKERNEL_MINFREE_PATH, W_OK);
-    use_inkernel_interface = has_inkernel_module;
-
-    if (use_inkernel_interface) {
-        ALOGI("Using in-kernel low memory killer interface");
-        if (init_poll_kernel()) {
-            epev.events = EPOLLIN;
-            epev.data.ptr = (void*)&kernel_poll_hinfo;
-            if (epoll_ctl(epollfd, EPOLL_CTL_ADD, kpoll_fd, &epev) != 0) {
-                ALOGE("epoll_ctl for lmk events failed (errno=%d)", errno);
-                close(kpoll_fd);
-                kpoll_fd = -1;
-            } else {
-                maxevents++;
-                /* let the others know it does support reporting kills */
-                property_set("sys.lmk.reportkills", "1");
-            }
+    // Do not register monitors until boot completed for devices configured
+    // for delaying monitors. This is done to save CPU cycles for low
+    // resource devices during boot up.
+    if (!delay_monitors_until_boot || property_get_bool("sys.boot_completed", false)) {
+        if (!init_monitors()) {
+            return -1;
         }
-    } else {
-        // Do not register monitors until boot completed for devices configured
-        // for delaying monitors. This is done to save CPU cycles for low
-        // resource devices during boot up.
-        if (!delay_monitors_until_boot || property_get_bool("sys.boot_completed", false)) {
-            if (!init_monitors()) {
-                return -1;
-            }
-        }
-        /* let the others know it does support reporting kills */
-        property_set("sys.lmk.reportkills", "1");
     }
+    /* let the others know it does support reporting kills */
+    property_set("sys.lmk.reportkills", "1");
 
     for (i = 0; i <= ADJTOSLOT(OOM_SCORE_ADJ_MAX); i++) {
         procadjslot_list[i].next = &procadjslot_list[i];
@@ -4178,30 +4019,28 @@ int main(int argc, char **argv) {
     ctx = create_android_logger(KILLINFO_LOG_TAG);
 
     if (!init()) {
-        if (!use_inkernel_interface) {
-            /*
-             * MCL_ONFAULT pins pages as they fault instead of loading
-             * everything immediately all at once. (Which would be bad,
-             * because as of this writing, we have a lot of mapped pages we
-             * never use.) Old kernels will see MCL_ONFAULT and fail with
-             * EINVAL; we ignore this failure.
-             *
-             * N.B. read the man page for mlockall. MCL_CURRENT | MCL_ONFAULT
-             * pins ⊆ MCL_CURRENT, converging to just MCL_CURRENT as we fault
-             * in pages.
-             */
-            /* CAP_IPC_LOCK required */
-            if (mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) && (errno != EINVAL)) {
-                ALOGW("mlockall failed %s", strerror(errno));
-            }
+        /*
+         * MCL_ONFAULT pins pages as they fault instead of loading
+         * everything immediately all at once. (Which would be bad,
+         * because as of this writing, we have a lot of mapped pages we
+         * never use.) Old kernels will see MCL_ONFAULT and fail with
+         * EINVAL; we ignore this failure.
+         *
+         * N.B. read the man page for mlockall. MCL_CURRENT | MCL_ONFAULT
+         * pins ⊆ MCL_CURRENT, converging to just MCL_CURRENT as we fault
+         * in pages.
+         */
+        /* CAP_IPC_LOCK required */
+        if (mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) && (errno != EINVAL)) {
+            ALOGW("mlockall failed %s", strerror(errno));
+        }
 
-            /* CAP_NICE required */
-            struct sched_param param = {
-                    .sched_priority = 1,
-            };
-            if (sched_setscheduler(0, SCHED_FIFO, &param)) {
-                ALOGW("set SCHED_FIFO failed %s", strerror(errno));
-            }
+        /* CAP_NICE required */
+        struct sched_param param = {
+                .sched_priority = 1,
+        };
+        if (sched_setscheduler(0, SCHED_FIFO, &param)) {
+            ALOGW("set SCHED_FIFO failed %s", strerror(errno));
         }
 
         if (init_reaper()) {

@@ -122,23 +122,6 @@ size_t lmkd_pack_set_kill_occurred(LMK_KILL_OCCURRED_PACKET packet,
 struct memory_stat* stats_read_memory_stat(int pid, int64_t rss_bytes, int64_t anon_rss_bytes,
                                            int64_t dmabuf_rss_bytes, int64_t swap_bytes);
 
-/**
- * Registers a process taskname by pid, while it is still alive.
- */
-void stats_store_taskname(int pid, const char* taskname);
-
-/**
- * Unregister all process tasknames.
- */
-void stats_purge_tasknames();
-
-/**
- * Unregister a process taskname, e.g. after it has been killed.
- */
-void stats_remove_taskname(int pid);
-
-const char* stats_get_task_name(int pid);
-
 #else /* LMKD_LOG_STATS */
 
 static inline size_t
@@ -152,14 +135,6 @@ static inline struct memory_stat *stats_read_memory_stat(int pid __unused,
                                     int64_t rss_bytes __unused, int64_t swap_bytes __unused) {
     return NULL;
 }
-
-static inline void stats_store_taskname(int pid __unused, const char* taskname __unused) {}
-
-static inline void stats_purge_tasknames() {}
-
-static inline void stats_remove_taskname(int pid __unused) {}
-
-static inline const char* stats_get_task_name(int pid __unused) { return NULL; }
 
 #endif /* LMKD_LOG_STATS */
 
