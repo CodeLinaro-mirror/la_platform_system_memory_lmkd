@@ -31,8 +31,6 @@
 
 using namespace android::base;
 
-#define INKERNEL_MINFREE_PATH "/sys/module/lowmemorykiller/parameters/minfree"
-
 #define LMKD_LOGCAT_MARKER "lowmemorykiller"
 #define LMKD_KILL_TEMPLATE "Kill \'[^']*\' \\\(%d\\)"
 #define LMKD_REAP_TEMPLATE "Process %d was reaped"
@@ -67,11 +65,6 @@ class LmkdTest : public ::testing::Test {
 
         if (!__android_log_is_debuggable()) {
             GTEST_SKIP() << "Must be userdebug build, skipping test";
-        }
-
-        if (!access(INKERNEL_MINFREE_PATH, W_OK)) {
-            GTEST_SKIP() << "Must not have kernel lowmemorykiller driver,"
-                         << " skipping test";
         }
 
         // should be able to turn on lmkd debug information
