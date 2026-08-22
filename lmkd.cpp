@@ -2469,6 +2469,7 @@ static int kill_one_process(struct proc* procp, int min_oom_score, struct kill_i
     kill_st.min_oom_score = min_oom_score;
     kill_st.free_mem_kb = mi->field.nr_free_pages * page_k;
     kill_st.free_swap_kb = get_free_swap(mi) * page_k;
+    kill_st.pid = static_cast<int32_t>(pid);
     stats_write_lmk_kill_occurred(&kill_st, mem_st);
 
     ctrl_data_write_lmk_kill_occurred((pid_t)pid, uid, rss_kb);
