@@ -194,6 +194,8 @@ size_t lmkd_pack_set_kill_occurred(LMK_KILL_OCCURRED_PACKET packet,
         index = pack_int64(packet, index, -1);
         index = pack_int64(packet, index, -1);
         index = pack_int64(packet, index, -1);
+        index = pack_int64(packet, index, -1);
+        index = pack_int64(packet, index, -1);
     }
 
     index = pack_int32(packet, index, kill_stat->uid);
