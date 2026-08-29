@@ -44,7 +44,7 @@ MemcgVersion memcg_version();
  * Max LMKD reply packet length in bytes
  * Notes about size calculation:
  * 4 bytes for packet type
- * 96 bytes for the LmkKillOccurred fields: memory_stat + kill_stat (note that
+ * 100 bytes for the LmkKillOccurred fields: memory_stat + kill_stat (note that
  *     two of kill_stat's 64-bit fields are encoded as 32-bit fields).
  * 2 bytes for process name string size
  * MAX_TASKNAME_LEN bytes for the process name string
@@ -53,7 +53,7 @@ MemcgVersion memcg_version();
  * - LMKD_REPLY_MAX_SIZE in LmkdConnection.java
  * - KILL_OCCURRED_MSG_SIZE in LmkdStatsReporter.java
  */
-#define LMKD_REPLY_MAX_SIZE 230
+#define LMKD_REPLY_MAX_SIZE 234
 
 /* LMK_MEMORY_STATS packet payload */
 struct memory_stat {
@@ -97,6 +97,7 @@ struct kill_stat {
     int64_t free_swap_kb;
     int32_t thrashing;
     int32_t max_thrashing;
+    int32_t pid;
 };
 
 /* LMKD reply packet to hold data for the LmkKillOccurred statsd atom */
