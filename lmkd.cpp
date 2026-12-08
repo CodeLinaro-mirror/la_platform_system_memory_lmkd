@@ -289,6 +289,9 @@ static int reaper_comm_fd[2];
 static int32_t MGLRU_status = 0;
 
 static bool force_consider_cache = false;
+// Retry watermark calculation with file cache before killing an app at or below
+// VISIBLE_APP_ADJ after all higher-adj candidates are exhausted.
+static bool retry_cache_before_visible_kill = false;
 
 // When true, the current kill pass must not kill foreground (top-critical) processes
 // even in the final PROTECT_NONE fallback. Set per-event based on kill_reason: PSI-driven
@@ -2910,6 +2913,16 @@ static bool only_home_or_top_left_to_kill(int min_score_adj) {
             has_kill_candidate(min_score_adj, PROTECT_NONE);
 }
 
+static bool only_visible_or_foreground_left_to_kill(int min_score_adj) {
+    if (!retry_cache_before_visible_kill) {
+        return false;
+    }
+
+    return min_score_adj <= VISIBLE_APP_ADJ &&
+            !has_kill_candidate(VISIBLE_APP_ADJ + 1, PROTECT_NONE) &&
+            has_kill_candidate(min_score_adj, PROTECT_NONE);
+}
+
 /*
  * Allow lmkd to "find" shell scripts with oom_score_adj >= 0
  * Since we are not informed when a shell script exit, the generated
@@ -4311,10 +4324,12 @@ update_watermarks:
         }
 
         if (!force_consider_cache && !retried_with_force_consider_cache &&
-                only_home_or_top_left_to_kill(min_score_adj)) {
+                (only_home_or_top_left_to_kill(min_score_adj) ||
+                 only_visible_or_foreground_left_to_kill(min_score_adj))) {
             force_consider_cache = true;
             retried_with_force_consider_cache = true;
-            ULMK_LOG(D, "Only home/top kill candidates remain; recomputing watermarks with cache");
+            ULMK_LOG(D, "Only home/top or adj <= %d kill candidates remain; "
+                    "recomputing watermarks with cache", VISIBLE_APP_ADJ);
             goto update_watermarks;
         }
 
@@ -5265,6 +5280,8 @@ static void printLMKDConfigs() {
             psi_cont_event_thresh, (long)stall_limit_critical, (long)filecache_min_kb);
     ALOGD("Configs :        wmark_boost_factor : %5d,            cache_percent :  %.2f",
             wmark_boost_factor, cache_percent);
+    ALOGD("Configs : retry_cache_before_visible_kill : %5s",
+          retry_cache_before_visible_kill ? "true" : "false");
 }
 static void update_perf_props() {
 
@@ -5298,6 +5315,14 @@ static void update_perf_props() {
         strlcpy(property, perf_get_prop("ro.lmk.protect_fg_until_wmark", default_value).value,
             PROPERTY_VALUE_MAX);
         protect_fg_until_wmark = (!strncmp(property,"false",PROPERTY_VALUE_MAX))? false : true;
+
+        strlcpy(default_value, (retry_cache_before_visible_kill)? "true" : "false",
+            PROPERTY_VALUE_MAX);
+        strlcpy(property,
+            perf_get_prop("ro.lmk.retry_cache_before_visible_kill", default_value).value,
+            PROPERTY_VALUE_MAX);
+        retry_cache_before_visible_kill =
+            (!strncmp(property,"false",PROPERTY_VALUE_MAX))? false : true;
 
         snprintf(default_value, PROPERTY_VALUE_MAX, "%lu", (kill_timeout_ms));
         strlcpy(property, perf_get_prop("ro.lmk.kill_timeout_ms_dup", default_value).value,
